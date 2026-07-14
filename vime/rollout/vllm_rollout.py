@@ -623,6 +623,17 @@ async def generate_rollout_async(
                 )
                 do_print = False
 
+            # Log every group's per-sample lengths + response snippet
+            for s in (group[0] if isinstance(group[0], list) else group):
+                prompt_len = len(s.tokens) - s.response_length if hasattr(s, 'response_length') else -1
+                resp_snippet = s.response[:200] if hasattr(s, 'response') and s.response else ""
+                logger.info(
+                    f"[ROLLOUT-SAMPLE] idx={s.index} status={s.status} "
+                    f"token_len={len(s.tokens)} prompt_len={prompt_len} "
+                    f"resp_len={s.response_length} reward={s.reward} "
+                    f"resp_head={repr(resp_snippet)}"
+                )
+
             assert len(group) == args.n_samples_per_prompt
             all_data.append(group)
 

@@ -1,0 +1,12 @@
+eval:
+  defaults:
+    max_response_len: 16384
+    n_samples_per_eval_prompt: 1
+    top_k: 1
+  datasets:
+    - name: gsm8k
+      path: /mnt/shared/aoshen/data/gsm8k/test.parquet
+      rm_type: math
+      input_key: messages
+      label_key: label
+      apply_chat_template: false
