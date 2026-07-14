@@ -107,19 +107,40 @@ Megatron BF16 weights
 
 ## 不要做的事情
 
-- **不要直接在容器里改 vLLM 代码然后忘记测试** — 必须先 `ast.parse` + `import` 验证，参考 `vllm-agent-infra/core/sop/DEBUG_LOG_SOP.zh.md`
-- **不要用 `code.replace(old, new, 1)` patch 时不数目标出现次数** — 同一个 method 里多次出现会导致 Python 作用域 `UnboundLocalError`
+- **不要直接在容器里改 vLLM 代码然后忘记测试** — 必须先 `ast.parse` + `import` 验证（见下方 SOP）
+- **不要用 `code.replace(old, new, 1)` patch 时不数目标出现次数** — 同一个 method 里多次出现会导致 Python 作用域 `UnboundLocalError`。先 `grep -c '<target>' <file>` 数一下
 - **不要 `import logging` 在有 `logger = init_logger(__name__)` 的 vLLM 文件里** — 用已有的 `logger` 或 `import logging as _alias`
 - **不要假设 int32 ~1.9B 的 scale 值是"垃圾"** — 那是 DeepGEMM 的正常打包格式
 
+## vLLM Patch SOP（精简版）
+
+vLLM 代码在 `vime-fleet` Docker 容器内（`/usr/local/lib/python3.12/dist-packages/vllm/`）。部署流程：
+
+1. **备份原始文件**（已有：`agent_run/vllm_originals/`）
+2. **写 patch 脚本放共享存储**，脚本必须：先恢复原始文件 → 再打 patch → `ast.parse` 验证
+3. **本地测试**：`docker exec vime-fleet python3 <script>` + `docker exec vime-fleet python3 -c "import <module>"`
+4. **部署到所有节点**：`ssh trayXX "docker exec vime-fleet python3 /mnt/shared/.../script.py"`
+5. **启动后 2 分钟内检查**：`grep "UnboundLocalError\|SyntaxError" <log>`
+
+## Miles FP8 参考实现
+
+Miles（slime fork，用 SGLang）的解决方案在 `miles/miles/backends/megatron_utils/megatron_to_hf/processors/quantizer_fp8.py`。
+它在 Megatron 侧就把 scale 转成推理侧要求的格式（`quant_weight_ue8m0` + `transform_scale_ue8m0`），不依赖推理侧后处理。
+clone 参考：`git clone --depth=1 https://github.com/radixark/miles.git`
+
 ## 文件索引
+
+所有文件都已提交到 `fp8-debug-glm52` 分支：
 
 | 路径 | 用途 |
 |------|------|
-| `agent_run/restore_and_dump.py` | 参数 dump patch 脚本（Point A + C） |
+| `HANDOFF.md` | 本文件 |
+| `agent_run/restore_and_dump.py` | 参数 dump patch 脚本（Point A + C），下一步要用 |
 | `agent_run/restore_and_patch.py` | MLA 诊断 log patch 脚本（已完成使命） |
-| `agent_run/vllm_originals/` | vLLM 原始文件备份（5 个文件） |
-| `agent_run/results/glm-5.2-fp8/snapshot/` | Bug snapshot 文档 |
-| `agent_run/results/glm-5.2-fp8/train-*.log` | 历次 run 的日志 |
-| `miles/` | Miles 代码（FP8 参考实现） |
-| `vllm-agent-infra/core/sop/DEBUG_LOG_SOP.zh.md` | Debug log 注入 SOP |
+| `agent_run/patch_mla_diag_clean.py` | 早期 MLA 诊断 patch（参考） |
+| `agent_run/vllm_originals/` | vLLM 原始文件备份（fp8.py, gpu_worker.py, layerwise.py, mla_attention.py, quant_utils.py） |
+| `agent_run/results/glm-5.2-fp8/snapshot/` | Bug snapshot 文档 + metadata |
+| `scripts/run-glm5.2-744B-A40B.sh` | 训练启动脚本 |
+| `scripts/vllm_glm52_744B_A40B.yaml` | vLLM 引擎配置 |
+| `scripts/eval-glm5.2-gsm8k.yaml` | GSM8K eval 配置 |
+| `scripts/convert-glm5.2-ckpt.sh` | checkpoint 转换 |

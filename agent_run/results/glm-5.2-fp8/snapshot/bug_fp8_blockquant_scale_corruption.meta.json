@@ -1,0 +1,20 @@
+{
+  "cmd": "bash scripts/run-glm5.2-744B-A40B.sh (--hf-checkpoint GLM-5.2-FP8)",
+  "git_commit": "073452f3",
+  "env_pins": {
+    "vllm": "0.24.0",
+    "torch": "2.11.0+cu130",
+    "gpu": "NVIDIA GB300",
+    "driver": "595.71.05"
+  },
+  "ts": "2026-07-07T02:12:00Z",
+  "agent": "claude-opus-4-6",
+  "bug_type": "vllm_layerwise_reload_fp8_blockquant_scale_corruption",
+  "affected_models": ["GLM-5.2-744B-A40B", "Moonlight-16B-A3B (logprob mismatch)"],
+  "trigger_config": {
+    "quantization_config.weight_block_size": [128, 128],
+    "quantization_config.quant_method": "fp8",
+    "is_checkpoint_format": true,
+    "megatron_to_hf_mode": "raw"
+  }
+}
