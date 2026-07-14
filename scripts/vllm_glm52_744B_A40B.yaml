@@ -1,0 +1,6 @@
+vllm:
+  - name: default
+    server_groups:
+      - worker_type: regular
+        num_gpus: 64
+        num_gpus_per_engine: 8

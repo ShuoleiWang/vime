@@ -1,0 +1,8 @@
+agent_run/results/
+agent_run/data/
+__pycache__/
+*.zip
+*.log
+*.pyc
+.git/
+imgs/

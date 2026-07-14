@@ -31,24 +31,12 @@ class HfWeightIteratorDirect(HfWeightIteratorBase):
             yield hf_named_tensors
             del megatron_full_params
 
-    _snap_targets = {"layers.3.mlp.gate_proj", "layers.3.self_attn.kv_b_proj", "layers.3.self_attn.kv_a_proj"}
-
     def _convert_to_hf_named_tensors(self, megatron_full_params: Sequence[torch.Tensor], param_infos: list[ParamInfo]):
         hf_named_tensors = []
         for info, param in zip(param_infos, megatron_full_params, strict=False):
-            converted = convert_to_hf(self.args, self.model_name, info.name, param, self.quantization_config)
-            if dist.get_rank() == 0:
-                for hf_name, hf_tensor in converted:
-                    if any(t in hf_name for t in self._snap_targets):
-                        p = hf_tensor.float()
-                        print(
-                            f"[WEIGHT-SNAP-B] name={hf_name} dtype={hf_tensor.dtype} "
-                            f"shape={list(hf_tensor.shape)} has_nan={p.isnan().any().item()} "
-                            f"absmax={p.abs().max().item():.6f} "
-                            f"first5={hf_tensor.flatten()[:5].tolist()}",
-                            flush=True,
-                        )
-            hf_named_tensors.extend(converted)
+            hf_named_tensors.extend(
+                convert_to_hf(self.args, self.model_name, info.name, param, self.quantization_config)
+            )
         return hf_named_tensors
 
 
