@@ -20,9 +20,13 @@ import torch
 from vime.utils.types import ParamInfo
 
 MODULE_PATH = "vime.backends.megatron_utils.update_weight.update_weight_from_distributed"
+COORDINATOR_MODULE = "vime.backends.megatron_utils.update_weight.coordinator"
 COMMON_MODULE = "vime.backends.megatron_utils.update_weight.common"
 DIRECT_MODULE = "vime.backends.megatron_utils.update_weight.hf_weight_iterator_direct"
 CONVERTER_MODULE = "vime.backends.megatron_utils.megatron_to_hf"
+CHECKPOINT_DELTA_UPDATER_MODULE = (
+    "vime.backends.megatron_utils.update_weight.update_weight_from_checkpoint_delta"
+)
 
 NUM_GPUS = 0
 
@@ -54,6 +58,8 @@ _STUBBED_MODULES = (
     "vllm.distributed.weight_transfer.nccl_engine",
     "triton",
     "triton.language",
+    COORDINATOR_MODULE,
+    CHECKPOINT_DELTA_UPDATER_MODULE,
 )
 
 
@@ -137,7 +143,15 @@ class RecordingEngine:
         default_factory=lambda: RecordingRemoteMethod("destroy_ref")
     )
     start_weight_update: RecordingRemoteMethod = field(default_factory=lambda: RecordingRemoteMethod("start_ref"))
+    start_draft_weight_update: RecordingRemoteMethod = field(
+        default_factory=lambda: RecordingRemoteMethod("draft_ref")
+    )
     finish_weight_update: RecordingRemoteMethod = field(default_factory=lambda: RecordingRemoteMethod("finish_ref"))
+    pause_generation: RecordingRemoteMethod = field(default_factory=lambda: RecordingRemoteMethod("pause_ref"))
+    flush_cache: RecordingRemoteMethod = field(default_factory=lambda: RecordingRemoteMethod("flush_ref"))
+    post_process_weights: RecordingRemoteMethod = field(default_factory=lambda: RecordingRemoteMethod("post_ref"))
+    set_weight_version: RecordingRemoteMethod = field(default_factory=lambda: RecordingRemoteMethod("version_ref"))
+    continue_generation: RecordingRemoteMethod = field(default_factory=lambda: RecordingRemoteMethod("continue_ref"))
 
 
 @dataclass
@@ -199,7 +213,15 @@ def _patch_trainer_send(monkeypatch, upw, seen: list[dict]) -> None:
 
 def _make_instance(upw):
     obj = object.__new__(upw.UpdateWeightFromDistributed)
-    obj.args = type("Args", (), {"update_weight_buffer_size": 1 << 30})()
+    obj.args = type(
+        "Args",
+        (),
+        {
+            "update_weight_buffer_size": 1 << 30,
+            "enable_mtp_training": False,
+            "vllm_speculative_config": None,
+        },
+    )()
     obj.model = []
     obj.weights_getter = lambda: {}
     obj.model_name = "test"
@@ -292,6 +314,7 @@ def test_remote_kwargs_are_always_packed(upw, monkeypatch):
     assert "packed" not in kw
     assert "group_name" not in kw
     assert kw["weight_version"] == "42"
+    assert kw["record_weight_version"] is True
     assert kw["names"] == ["layer.0.weight"]
     assert kw["shapes"] == [torch.Size([2, 2])]
     assert kw["dtypes"] == [torch.float32]
@@ -341,6 +364,40 @@ def test_empty_tensor_list_still_dispatches(upw, monkeypatch):
     assert len(seen_send) == 1
     assert seen_send[0]["items"] == []
     assert seen_send[0]["packed"] is True
+
+
+@pytest.mark.unit
+def test_failed_bucket_transfer_releases_rollout_lock(upw, monkeypatch):
+    obj = _make_instance(upw)
+    pbar = MagicMock()
+    update_calls = []
+
+    def fake_update(*args, **kwargs):
+        update_calls.append((args, kwargs))
+        return ["update-ref"]
+
+    monkeypatch.setattr(
+        upw,
+        "update_weights_from_distributed",
+        fake_update,
+    )
+
+    def fake_get(refs):
+        if refs == "acquired":
+            return True
+        if refs == ["update-ref"]:
+            raise RuntimeError("update failed")
+        return refs
+
+    monkeypatch.setattr(upw.ray, "get", fake_get)
+
+    with pytest.raises(RuntimeError, match="update failed"):
+        obj._update_bucket_weights_from_distributed([("weight", object())], pbar=pbar)
+
+    assert len(obj.rollout_engine_lock.acquire.calls) == 1
+    assert len(obj.rollout_engine_lock.release.calls) == 1
+    assert update_calls[0][1]["record_weight_version"] is False
+    pbar.update.assert_not_called()
 
 
 @pytest.mark.unit
@@ -686,22 +743,229 @@ def test_weight_update_session_calls_start_and_finish(upw, monkeypatch):
 
     upw._begin_vllm_weight_update_session(engines)
     upw._end_vllm_weight_update_session(engines)
+    upw._begin_vllm_weight_update_session(engines, draft=True)
 
     assert len(engines[0].start_weight_update.calls) == 1
     assert engines[0].start_weight_update.calls[0].kwargs["is_checkpoint_format"] is True
     assert len(engines[1].start_weight_update.calls) == 1
     assert len(engines[0].finish_weight_update.calls) == 1
     assert len(engines[1].finish_weight_update.calls) == 1
-    assert barrier_calls == ["dummy-gloo-group", "dummy-gloo-group"]
+    assert len(engines[0].start_draft_weight_update.calls) == 1
+    assert len(engines[1].start_draft_weight_update.calls) == 1
+    assert barrier_calls == ["dummy-gloo-group", "dummy-gloo-group", "dummy-gloo-group"]
 
 
 @pytest.mark.unit
-def test_source_wraps_sync_with_weight_update_session(upw):
-    src = inspect.getsource(upw.UpdateWeightFromDistributed.update_weights)
-    assert "_begin_vllm_weight_update_session" in src
-    assert "start_draft_weight_update" in src
-    assert "_end_vllm_weight_update_session" in src
-    assert src.count("_send_weights_to_rollout_engines") == 2
+def test_distributed_adapter_commits_candidate_returned_by_coordinator(upw, monkeypatch):
+    obj = _make_instance(upw)
+    sessions = []
+
+    class RecordingCoordinator:
+        def __init__(self, rollout_engines, quantization_config):
+            assert rollout_engines is obj.rollout_engines
+            assert quantization_config is None
+
+        def run(self, *, current_version, transfer_target, transfer_draft):
+            assert current_version == 0
+            assert transfer_draft is None
+            transfer_target(1)
+            return 1
+
+    monkeypatch.setattr(upw, "WeightUpdateCoordinator", RecordingCoordinator)
+    monkeypatch.setattr(
+        obj,
+        "_run_weight_update_session",
+        lambda *, draft=False: sessions.append((obj.weight_version, draft)),
+    )
+
+    obj.update_weights()
+
+    assert sessions == [(1, False)]
+    assert obj.weight_version == 1
+
+
+@pytest.mark.unit
+def test_distributed_adapter_runs_target_then_mtp_draft(upw, monkeypatch):
+    obj = _make_instance(upw)
+    obj.args.enable_mtp_training = True
+    obj.args.vllm_speculative_config = {"method": "mtp"}
+    sessions = []
+
+    class RecordingCoordinator:
+        def __init__(self, rollout_engines, quantization_config):
+            pass
+
+        def run(self, *, current_version, transfer_target, transfer_draft):
+            assert transfer_draft is not None
+            transfer_target(current_version + 1)
+            transfer_draft(current_version + 1)
+            return current_version + 1
+
+    monkeypatch.setattr(upw, "WeightUpdateCoordinator", RecordingCoordinator)
+    monkeypatch.setattr(
+        obj,
+        "_run_weight_update_session",
+        lambda *, draft=False: sessions.append((obj.weight_version, draft)),
+    )
+
+    obj.update_weights()
+
+    assert sessions == [(1, False), (1, True)]
+    assert obj.weight_version == 1
+
+
+@pytest.mark.unit
+def test_distributed_adapter_restores_committed_version_on_failure(upw, monkeypatch):
+    obj = _make_instance(upw)
+
+    class FailingCoordinator:
+        def __init__(self, rollout_engines, quantization_config):
+            pass
+
+        def run(self, *, current_version, transfer_target, transfer_draft):
+            transfer_target(current_version + 1)
+            raise RuntimeError("transfer failed")
+
+    monkeypatch.setattr(upw, "WeightUpdateCoordinator", FailingCoordinator)
+    monkeypatch.setattr(obj, "_run_weight_update_session", lambda **_kwargs: None)
+
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        obj.update_weights()
+
+    assert obj.weight_version == 0
+
+
+@pytest.fixture
+def checkpoint_delta_updater(upw):
+    del upw
+    sys.modules.pop(CHECKPOINT_DELTA_UPDATER_MODULE, None)
+    try:
+        yield importlib.import_module(CHECKPOINT_DELTA_UPDATER_MODULE)
+    finally:
+        sys.modules.pop(CHECKPOINT_DELTA_UPDATER_MODULE, None)
+
+
+@pytest.mark.unit
+def test_checkpoint_delta_snapshot_commits_after_coordinator_success(
+    upw,
+    checkpoint_delta_updater,
+    monkeypatch,
+):
+    events = []
+
+    class Source:
+        is_seed_update = True
+        total_elements = 4
+        changed_elements = 4
+        wire_bytes = 8
+
+        def begin_update(self, *, base_version, target_version):
+            events.append(("begin", base_version, target_version))
+
+        def commit(self):
+            events.append(("commit",))
+
+        def abort(self):
+            events.append(("abort",))
+
+    obj = object.__new__(
+        checkpoint_delta_updater.UpdateWeightFromCheckpointDelta
+    )
+    obj.weight_version = 0
+    obj._is_pp_src_rank = True
+    obj._delta_source = Source()
+    obj.update_weight_metrics = {}
+
+    def coordinator_success(_self):
+        events.append(("coordinator-success",))
+        obj.weight_version = 1
+
+    monkeypatch.setattr(
+        upw.UpdateWeightFromDistributed,
+        "update_weights",
+        coordinator_success,
+    )
+
+    obj.update_weights()
+
+    assert events == [
+        ("begin", 0, 1),
+        ("coordinator-success",),
+        ("commit",),
+    ]
+
+
+@pytest.mark.unit
+def test_checkpoint_delta_snapshot_aborts_when_coordinator_fails(
+    upw,
+    checkpoint_delta_updater,
+    monkeypatch,
+):
+    events = []
+
+    class Source:
+        def begin_update(self, *, base_version, target_version):
+            events.append(("begin", base_version, target_version))
+
+        def commit(self):
+            events.append(("commit",))
+
+        def abort(self):
+            events.append(("abort",))
+
+    obj = object.__new__(
+        checkpoint_delta_updater.UpdateWeightFromCheckpointDelta
+    )
+    obj.weight_version = 0
+    obj._is_pp_src_rank = True
+    obj._delta_source = Source()
+
+    def coordinator_failure(_self):
+        events.append(("coordinator-failure",))
+        raise RuntimeError("publish failed")
+
+    monkeypatch.setattr(
+        upw.UpdateWeightFromDistributed,
+        "update_weights",
+        coordinator_failure,
+    )
+
+    with pytest.raises(RuntimeError, match="publish failed"):
+        obj.update_weights()
+
+    assert events == [
+        ("begin", 0, 1),
+        ("coordinator-failure",),
+        ("abort",),
+    ]
+
+
+@pytest.mark.unit
+def test_failed_distributed_session_attempts_finish_without_masking_original_error(upw, monkeypatch):
+    obj = _make_instance(upw)
+    calls = []
+
+    monkeypatch.setattr(
+        upw,
+        "_begin_vllm_weight_update_session",
+        lambda engines, *, draft=False: calls.append(("start", draft)),
+    )
+
+    def fail_finish(_engines):
+        calls.append(("finish", False))
+        raise RuntimeError("finish failed")
+
+    monkeypatch.setattr(upw, "_end_vllm_weight_update_session", fail_finish)
+
+    def fail_send():
+        raise RuntimeError("send failed")
+
+    monkeypatch.setattr(obj, "_send_weights_to_rollout_engines", fail_send)
+
+    with pytest.raises(RuntimeError, match="send failed"):
+        obj._run_weight_update_session()
+
+    assert calls == [("start", False), ("finish", False)]
 
 
 @pytest.mark.unit

@@ -52,6 +52,9 @@ def vllm_args() -> SimpleNamespace:
         vllm_pipeline_parallel_size=1,
         vllm_data_parallel_size=1,
         vllm_dp_size=1,
+        update_weight_mode="full",
+        update_weight_transport="nccl",
+        vllm_worker_extension_cls="",
     )
 
 
@@ -248,6 +251,42 @@ def test_compute_server_args_external_check_fields_skip_orchestration_fields(vll
 
 
 @pytest.mark.unit
+def test_compute_server_args_configures_direct_delta_worker(vllm_args):
+    vllm_args.rollout_external = False
+    vllm_args.update_weight_mode = "delta"
+
+    sa, check_fields = mod._compute_server_args(
+        vllm_args,
+        rank=0,
+        dist_init_addr=None,
+        host="127.0.0.1",
+        port=8000,
+    )
+
+    assert sa["weight_transfer_config"] == {"backend": "vime_delta_nccl"}
+    assert sa["worker_extension_cls"] == (
+        "vime.backends.vllm_utils.checkpoint_delta.VimeDeltaWorkerExtension"
+    )
+    assert "weight_transfer_config" in check_fields
+    assert "worker_extension_cls" in check_fields
+
+
+@pytest.mark.unit
+def test_compute_server_args_rejects_direct_delta_extension_override(vllm_args):
+    vllm_args.update_weight_mode = "delta"
+    vllm_args.vllm_worker_extension_cls = "custom.WorkerExtension"
+
+    with pytest.raises(ValueError, match="owns --vllm-worker-extension-cls"):
+        mod._compute_server_args(
+            vllm_args,
+            rank=0,
+            dist_init_addr=None,
+            host="127.0.0.1",
+            port=8000,
+        )
+
+
+@pytest.mark.unit
 def test_build_vllm_subprocess_env_colocate(vllm_args, monkeypatch):
     vllm_args.colocate = True
     monkeypatch.delenv("PYTHONPATH", raising=False)
@@ -260,6 +299,25 @@ def test_build_vllm_subprocess_env_colocate(vllm_args, monkeypatch):
     assert "VLLM_ALLOW_INSECURE_SERIALIZATION" in env
     assert env["VLLM_ALLOW_INSECURE_SERIALIZATION"] == "1"
     assert "PYTHONPATH" in env
+
+
+@pytest.mark.unit
+def test_build_vllm_subprocess_env_direct_delta_exposes_vime(vllm_args, monkeypatch):
+    vllm_args.rollout_external = False
+    vllm_args.update_weight_mode = "delta"
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION", raising=False)
+
+    env = mod._build_subprocess_env(
+        {
+            "_args": vllm_args,
+            "_visible_devices": "6,7",
+        }
+    )
+
+    assert "PYTHONPATH" in env
+    assert env["CUDA_VISIBLE_DEVICES"] == "6,7"
+    assert "VLLM_ALLOW_INSECURE_SERIALIZATION" not in env
 
 
 @pytest.mark.unit
@@ -420,6 +478,24 @@ def test_update_weights_from_tensor_does_not_advance_version_on_failure(vllm_eng
 
 
 @pytest.mark.unit
+def test_update_weights_from_tensor_can_defer_version_commit(vllm_engine, monkeypatch):
+    monkeypatch.setattr(vllm_engine, "_make_request", lambda *_args, **_kwargs: {"ok": True})
+    vllm_engine._weight_version = "old"
+
+    vllm_engine.update_weights_from_tensor(
+        names=[],
+        dtype_names=[],
+        shapes=[],
+        ipc_handles={},
+        tensor_sizes=[],
+        weight_version="candidate",
+        record_weight_version=False,
+    )
+
+    assert vllm_engine._weight_version == "old"
+
+
+@pytest.mark.unit
 def test_get_weight_version_returns_recorded_version(vllm_engine):
     vllm_engine._weight_version = "7"
     assert vllm_engine.get_weight_version() == "7"
@@ -439,6 +515,38 @@ def test_get_weight_version_worker_rank_returns_none_without_raise(vllm_engine):
     vllm_engine.node_rank = 1
     vllm_engine._weight_version = None
     assert vllm_engine.get_weight_version() is None
+
+
+@pytest.mark.unit
+def test_set_weight_version_commits_engine_core_before_wrapper(vllm_engine, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        vllm_engine,
+        "_make_request",
+        lambda endpoint, payload: calls.append((endpoint, payload)) or {"ok": True},
+    )
+    vllm_engine._weight_version = "old"
+
+    result = vllm_engine.set_weight_version("8")
+
+    assert result == {"ok": True}
+    assert calls == [("update_weight_version", {"new_version": "8"})]
+    assert vllm_engine._weight_version == "8"
+
+
+@pytest.mark.unit
+def test_set_weight_version_does_not_publish_wrapper_on_core_failure(vllm_engine, monkeypatch):
+    monkeypatch.setattr(
+        vllm_engine,
+        "_make_request",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("core failed")),
+    )
+    vllm_engine._weight_version = "old"
+
+    with pytest.raises(RuntimeError, match="core failed"):
+        vllm_engine.set_weight_version("8")
+
+    assert vllm_engine._weight_version == "old"
 
 
 @pytest.mark.unit
@@ -470,6 +578,53 @@ def test_update_weights_from_distributed_posts_update_weights_without_checkpoint
     assert info["packed"] is True
     assert "is_checkpoint_format" not in info
     assert vllm_engine._weight_version == "7"
+
+
+@pytest.mark.unit
+def test_update_weights_from_distributed_can_defer_version_commit(vllm_engine, monkeypatch):
+    monkeypatch.setattr(vllm_engine, "_make_request", lambda *_args, **_kwargs: {"ok": True})
+    vllm_engine._weight_version = "old"
+
+    vllm_engine.update_weights_from_distributed(
+        [],
+        [],
+        [],
+        weight_version="candidate",
+        record_weight_version=False,
+    )
+
+    assert vllm_engine._weight_version == "old"
+
+
+@pytest.mark.unit
+def test_update_checkpoint_delta_posts_payload_without_publishing_version(vllm_engine, monkeypatch):
+    posted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        vllm_engine,
+        "_make_request",
+        lambda endpoint, payload: posted.append((endpoint, payload)) or {"ok": True},
+    )
+    vllm_engine._weight_version = "old"
+    update_info = {
+        "schema_version": 1,
+        "base_version": 0,
+        "target_version": 1,
+        "sequence_no": 0,
+        "is_final": True,
+        "encoding": "indices",
+        "patches": [],
+        "position_count": 0,
+        "value_count": 0,
+        "value_dtype_name": "bfloat16",
+    }
+
+    result = vllm_engine.update_checkpoint_delta_from_distributed(
+        update_info=update_info
+    )
+
+    assert result == {"ok": True}
+    assert posted == [("update_weights", {"update_info": update_info})]
+    assert vllm_engine._weight_version == "old"
 
 
 @pytest.mark.unit
