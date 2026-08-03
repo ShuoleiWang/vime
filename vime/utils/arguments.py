@@ -1769,6 +1769,10 @@ def _validate_update_weight_args(args) -> None:
             raise NotImplementedError("Direct delta weight sync currently requires vLLM PP=1")
         if getattr(args, "vllm_data_parallel_size", 1) != 1:
             raise NotImplementedError("Direct delta weight sync currently requires vLLM DP=1")
+        if getattr(args, "vllm_enable_deterministic_inference", False):
+            raise NotImplementedError(
+                "Direct delta weight sync does not support batch-invariant deterministic inference"
+            )
         if getattr(args, "update_weight_start_version", 0) != 0:
             raise ValueError("Direct delta weight sync must start from version 0 and dense-seed the workers")
         worker_extension = getattr(args, "vllm_worker_extension_cls", "")

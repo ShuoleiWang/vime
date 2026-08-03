@@ -24,9 +24,7 @@ COORDINATOR_MODULE = "vime.backends.megatron_utils.update_weight.coordinator"
 COMMON_MODULE = "vime.backends.megatron_utils.update_weight.common"
 DIRECT_MODULE = "vime.backends.megatron_utils.update_weight.hf_weight_iterator_direct"
 CONVERTER_MODULE = "vime.backends.megatron_utils.megatron_to_hf"
-CHECKPOINT_DELTA_UPDATER_MODULE = (
-    "vime.backends.megatron_utils.update_weight.update_weight_from_checkpoint_delta"
-)
+CHECKPOINT_DELTA_UPDATER_MODULE = "vime.backends.megatron_utils.update_weight.update_weight_from_checkpoint_delta"
 
 NUM_GPUS = 0
 
@@ -765,9 +763,10 @@ def test_distributed_adapter_commits_candidate_returned_by_coordinator(upw, monk
             assert rollout_engines is obj.rollout_engines
             assert quantization_config is None
 
-        def run(self, *, current_version, transfer_target, transfer_draft):
+        def run(self, *, current_version, transfer_target, transfer_draft, commit):
             assert current_version == 0
             assert transfer_draft is None
+            assert commit is None
             transfer_target(1)
             return 1
 
@@ -795,8 +794,9 @@ def test_distributed_adapter_runs_target_then_mtp_draft(upw, monkeypatch):
         def __init__(self, rollout_engines, quantization_config):
             pass
 
-        def run(self, *, current_version, transfer_target, transfer_draft):
+        def run(self, *, current_version, transfer_target, transfer_draft, commit):
             assert transfer_draft is not None
+            assert commit is None
             transfer_target(current_version + 1)
             transfer_draft(current_version + 1)
             return current_version + 1
@@ -822,7 +822,8 @@ def test_distributed_adapter_restores_committed_version_on_failure(upw, monkeypa
         def __init__(self, rollout_engines, quantization_config):
             pass
 
-        def run(self, *, current_version, transfer_target, transfer_draft):
+        def run(self, *, current_version, transfer_target, transfer_draft, commit):
+            assert commit is None
             transfer_target(current_version + 1)
             raise RuntimeError("transfer failed")
 
@@ -846,7 +847,7 @@ def checkpoint_delta_updater(upw):
 
 
 @pytest.mark.unit
-def test_checkpoint_delta_snapshot_commits_after_coordinator_success(
+def test_checkpoint_delta_snapshot_commits_before_coordinator_returns(
     upw,
     checkpoint_delta_updater,
     monkeypatch,
@@ -868,15 +869,17 @@ def test_checkpoint_delta_snapshot_commits_after_coordinator_success(
         def abort(self):
             events.append(("abort",))
 
-    obj = object.__new__(
-        checkpoint_delta_updater.UpdateWeightFromCheckpointDelta
-    )
+    obj = object.__new__(checkpoint_delta_updater.UpdateWeightFromCheckpointDelta)
     obj.weight_version = 0
     obj._is_pp_src_rank = True
     obj._delta_source = Source()
     obj.update_weight_metrics = {}
 
     def coordinator_success(_self):
+        events.append(("coordinator-enter",))
+        commit = _self._get_weight_update_commit()
+        assert commit is not None
+        commit()
         events.append(("coordinator-success",))
         obj.weight_version = 1
 
@@ -890,8 +893,9 @@ def test_checkpoint_delta_snapshot_commits_after_coordinator_success(
 
     assert events == [
         ("begin", 0, 1),
-        ("coordinator-success",),
+        ("coordinator-enter",),
         ("commit",),
+        ("coordinator-success",),
     ]
 
 
@@ -913,9 +917,7 @@ def test_checkpoint_delta_snapshot_aborts_when_coordinator_fails(
         def abort(self):
             events.append(("abort",))
 
-    obj = object.__new__(
-        checkpoint_delta_updater.UpdateWeightFromCheckpointDelta
-    )
+    obj = object.__new__(checkpoint_delta_updater.UpdateWeightFromCheckpointDelta)
     obj.weight_version = 0
     obj._is_pp_src_rank = True
     obj._delta_source = Source()

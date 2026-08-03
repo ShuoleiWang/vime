@@ -5,9 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from vime.backends.megatron_utils.update_weight.checkpoint_delta import (
-    CheckpointDeltaSource,
-)
+from vime.backends.megatron_utils.update_weight.checkpoint_delta import CheckpointDeltaSource
 
 NUM_GPUS = 0
 
@@ -77,7 +75,7 @@ def test_steady_update_emits_absolute_sparse_checkpoint_values():
         source,
         [
             ("model.a", _bf16([[1, 2], [3, 4]])),
-            ("model.b", _bf16([10, 20, 30])),
+            ("model.b", _bf16([0.0, 20, 30])),
         ],
     )
 
@@ -85,7 +83,7 @@ def test_steady_update_emits_absolute_sparse_checkpoint_values():
     chunks = source.encode_chunk(
         [
             ("model.a", _bf16([[1, 9], [3, -4]])),
-            ("model.b", _bf16([11, 20, 30])),
+            ("model.b", _bf16([-0.0, 20, 30])),
         ]
     )
     final = source.finish_update()
@@ -97,7 +95,8 @@ def test_steady_update_emits_absolute_sparse_checkpoint_values():
     assert not chunk.is_final
     assert torch.equal(chunk.positions, torch.tensor([1, 3, 0], dtype=torch.int32))
     # These are the absolute target values, not arithmetic deltas from the seed.
-    assert torch.equal(chunk.values, _bf16([9, -4, 11]))
+    assert torch.equal(chunk.values, _bf16([9, -4, -0.0]))
+    assert torch.signbit(chunk.values[-1])
     assert [patch.name for patch in chunk.patches] == ["model.a", "model.b"]
     assert [
         (
@@ -113,14 +112,32 @@ def test_steady_update_emits_absolute_sparse_checkpoint_values():
     assert final.sequence_no == 1
     assert source.total_elements == 7
     assert source.changed_elements == 3
+    assert source.wire_bytes == 18
+
+    source.commit()
+    source.begin_update(base_version=2, target_version=3)
+    assert (
+        source.encode_chunk(
+            [
+                ("model.a", _bf16([[1, 9], [3, -4]])),
+                ("model.b", _bf16([-0.0, 20, 30])),
+            ]
+        )
+        == []
+    )
+    source.abort()
 
 
 @pytest.mark.unit
 def test_noop_steady_update_emits_only_an_empty_final_chunk():
     source = CheckpointDeltaSource()
-    weights = [("model.a", _bf16([1, 2, 3]))]
+    seed = _bf16([1, 2, 3])
+    weights = [("model.a", seed)]
     _commit_seed(source, weights)
 
+    # The committed snapshot must not share storage with a CPU input tensor.
+    seed[0] = 9
+    weights = [("model.a", _bf16([1, 2, 3]))]
     source.begin_update(base_version=1, target_version=2)
     assert source.encode_chunk(weights) == []
     final = source.finish_update()
@@ -163,6 +180,27 @@ def test_abort_keeps_the_last_committed_baseline():
 
 
 @pytest.mark.unit
+def test_commit_updates_independent_buckets():
+    source = CheckpointDeltaSource()
+    source.begin_update(base_version=0, target_version=1)
+    source.encode_chunk([("model.a", _bf16([1, 2]))])
+    source.encode_chunk([("model.b", _bf16([3, 4]))])
+    source.finish_update()
+    source.commit()
+
+    source.begin_update(base_version=1, target_version=2)
+    source.encode_chunk([("model.a", _bf16([10, 2]))])
+    source.encode_chunk([("model.b", _bf16([3, 40]))])
+    source.finish_update()
+    source.commit()
+
+    source.begin_update(base_version=2, target_version=3)
+    assert source.encode_chunk([("model.a", _bf16([10, 2]))]) == []
+    assert source.encode_chunk([("model.b", _bf16([3, 40]))]) == []
+    source.abort()
+
+
+@pytest.mark.unit
 def test_inventory_drift_and_version_mismatch_are_rejected():
     source = CheckpointDeltaSource()
     _commit_seed(
@@ -179,7 +217,7 @@ def test_inventory_drift_and_version_mismatch_are_rejected():
         source.begin_update(base_version=1, target_version=3)
 
     source.begin_update(base_version=1, target_version=2)
-    with pytest.raises(RuntimeError, match=r"new tensor 'model.c'"):
+    with pytest.raises(RuntimeError, match=r"bucket 0 tensor count changed: expected 2, got 3"):
         source.encode_chunk(
             [
                 ("model.a", _bf16([1, 2])),
@@ -190,10 +228,22 @@ def test_inventory_drift_and_version_mismatch_are_rejected():
     source.abort()
 
     source.begin_update(base_version=1, target_version=2)
-    assert source.encode_chunk([("model.a", _bf16([1, 2]))]) == []
-    with pytest.raises(RuntimeError, match=r"missing tensors \['model.b'\]"):
-        source.finish_update()
+    with pytest.raises(RuntimeError, match=r"bucket 0 tensor count changed: expected 2, got 1"):
+        source.encode_chunk([("model.a", _bf16([1, 2]))])
     source.abort()
+
+    bucketed = CheckpointDeltaSource()
+    bucketed.begin_update(base_version=0, target_version=1)
+    bucketed.encode_chunk([("model.a", _bf16([1, 2]))])
+    bucketed.encode_chunk([("model.b", _bf16([3, 4]))])
+    bucketed.finish_update()
+    bucketed.commit()
+
+    bucketed.begin_update(base_version=1, target_version=2)
+    assert bucketed.encode_chunk([("model.a", _bf16([1, 2]))]) == []
+    with pytest.raises(RuntimeError, match=r"bucket count changed: expected 2, got 1"):
+        bucketed.finish_update()
+    bucketed.abort()
 
     fresh = CheckpointDeltaSource()
     with pytest.raises(ValueError, match="must start at version 0"):

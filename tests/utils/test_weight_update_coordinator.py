@@ -1,4 +1,4 @@
-"""CPU unit tests for the shared full-weight update coordinator."""
+"""CPU unit tests for the shared weight update coordinator."""
 
 from __future__ import annotations
 
@@ -110,6 +110,7 @@ def test_success_orders_control_plane_and_returns_candidate(coordinator_module, 
         current_version=7,
         transfer_target=lambda candidate: events.append(("target", candidate)),
         transfer_draft=lambda candidate: events.append(("draft", candidate)),
+        commit=lambda: events.append(("commit",)),
     )
 
     assert version == 8
@@ -127,6 +128,7 @@ def test_success_orders_control_plane_and_returns_candidate(coordinator_module, 
         "barrier",
         "e0.post_process",
         "e1.post_process",
+        "commit",
         "e0.set_version",
         "e1.set_version",
         "e0.continue",
@@ -267,6 +269,29 @@ def test_quant_post_process_failure_does_not_publish_or_resume(coordinator_modul
 
 
 @pytest.mark.unit
+def test_source_commit_failure_does_not_publish_or_resume(coordinator_module, monkeypatch):
+    events: list[tuple] = []
+    engines = [RecordingEngine("e0", events)]
+    _patch_runtime(monkeypatch, coordinator_module, rank=0, events=events)
+    coordinator = coordinator_module.WeightUpdateCoordinator(engines, None)
+
+    def fail_commit():
+        events.append(("commit",))
+        raise RuntimeError("source commit failed")
+
+    with pytest.raises(RuntimeError, match="source commit failed"):
+        coordinator.run(
+            current_version=2,
+            transfer_target=lambda candidate: events.append(("target", candidate)),
+            commit=fail_commit,
+        )
+
+    assert "commit" in [event[0] for event in events]
+    assert engines[0].set_weight_version.calls == []
+    assert engines[0].continue_generation.calls == []
+
+
+@pytest.mark.unit
 def test_nonzero_rank_receives_rank_zero_control_failure(coordinator_module, monkeypatch):
     events: list[tuple] = []
     engines = [RecordingEngine("e0", events)]
@@ -301,6 +326,7 @@ def test_nonzero_rank_only_runs_transfers_and_barriers(coordinator_module, monke
         current_version=4,
         transfer_target=lambda candidate: events.append(("target", candidate)),
         transfer_draft=lambda candidate: events.append(("draft", candidate)),
+        commit=lambda: events.append(("commit",)),
     )
 
     assert version == 5

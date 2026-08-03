@@ -7,6 +7,7 @@ import torch
 from vllm.distributed.weight_transfer import WeightTransferEngineFactory
 from vllm.distributed.weight_transfer.base import WeightTransferUpdateInfo
 from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferEngine
+from vllm.model_executor.model_loader.ep_weight_filter import compute_local_expert_ids, should_skip_weight
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -27,6 +28,38 @@ def _checkpoint_patch_api():
             raise
         raise RuntimeError("VIME direct DWU requires a vLLM build containing PR #50723") from exc
     return CheckpointWeightPatch, load_checkpoint_weight_patches
+
+
+def _get_local_expert_ids(vllm_config) -> set[int] | None:
+    """Return the experts owned by this rank when EP weight filtering is enabled."""
+    model_config = vllm_config.model_config
+    parallel_config = vllm_config.parallel_config
+    filter_enabled = (
+        model_config.is_moe and parallel_config.enable_expert_parallel and parallel_config.enable_ep_weight_filter
+    )
+    if not filter_enabled or parallel_config.enable_eplb:
+        return None
+
+    num_experts = model_config.get_num_experts()
+    if num_experts <= 0:
+        return None
+
+    from vllm.distributed import get_dp_group, get_pcp_group, get_tensor_model_parallel_rank
+
+    dp_size = parallel_config.data_parallel_size
+    tp_size = parallel_config.tensor_parallel_size
+    pcp_size = parallel_config.prefill_context_parallel_size
+    dp_rank = get_dp_group().rank_in_group if dp_size > 1 else 0
+    tp_rank = get_tensor_model_parallel_rank() if tp_size > 1 else 0
+    pcp_rank = get_pcp_group().rank_in_group if pcp_size > 1 else 0
+    ep_size = dp_size * pcp_size * tp_size
+    ep_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank
+    return compute_local_expert_ids(
+        num_experts,
+        ep_size,
+        ep_rank,
+        placement=parallel_config.expert_placement_strategy,
+    )
 
 
 @dataclass
@@ -96,6 +129,7 @@ class VimeDeltaNCCLWeightTransferEngine(NCCLWeightTransferEngine):
         self._reload_initialized = False
         self._final_received = False
         self._update_failed = False
+        self._local_expert_ids = _get_local_expert_ids(vllm_config)
 
     def init_transfer_engine(self, init_info) -> None:
         super().init_transfer_engine(init_info)
@@ -167,9 +201,7 @@ class VimeDeltaNCCLWeightTransferEngine(NCCLWeightTransferEngine):
             if update_info.encoding == "dense" and not self._reload_initialized:
                 self._reload_initialized = True
                 try:
-                    from vllm.model_executor.model_loader.reload import (
-                        initialize_layerwise_reload,
-                    )
+                    from vllm.model_executor.model_loader.reload import initialize_layerwise_reload
 
                     initialize_layerwise_reload(self.model)
                 except BaseException:
@@ -179,6 +211,8 @@ class VimeDeltaNCCLWeightTransferEngine(NCCLWeightTransferEngine):
             CheckpointWeightPatch, load_checkpoint_weight_patches = _checkpoint_patch_api()
             patches = []
             for spec in update_info.patches:
+                if should_skip_weight(spec["name"], self._local_expert_ids):
+                    continue
                 patch_indices = None
                 if update_info.encoding == "indices":
                     patch_indices = positions[spec["position_start"] : spec["position_end"]]
@@ -203,14 +237,21 @@ class VimeDeltaNCCLWeightTransferEngine(NCCLWeightTransferEngine):
     def _accept_chunk_metadata(self, update_info: VimeDeltaNCCLUpdateInfo) -> None:
         if self._session_base_version is None:
             if update_info.base_version != self._committed_version:
-                raise RuntimeError(f"Checkpoint delta base version mismatch: worker={self._committed_version}, update={update_info.base_version}")
+                raise RuntimeError(
+                    f"Checkpoint delta base version mismatch: worker={self._committed_version}, update={update_info.base_version}"
+                )
             self._session_base_version = update_info.base_version
             self._session_target_version = update_info.target_version
-        elif update_info.base_version != self._session_base_version or update_info.target_version != self._session_target_version:
+        elif (
+            update_info.base_version != self._session_base_version
+            or update_info.target_version != self._session_target_version
+        ):
             raise ValueError("One direct DWU session cannot mix update versions")
 
         if update_info.sequence_no != self._next_sequence_no:
-            raise ValueError(f"Checkpoint delta sequence mismatch: expected {self._next_sequence_no}, got {update_info.sequence_no}")
+            raise ValueError(
+                f"Checkpoint delta sequence mismatch: expected {self._next_sequence_no}, got {update_info.sequence_no}"
+            )
         self._next_sequence_no += 1
 
         if self._session_encoding is None:
@@ -223,9 +264,7 @@ class VimeDeltaNCCLWeightTransferEngine(NCCLWeightTransferEngine):
             if not self._final_received:
                 raise RuntimeError("Direct DWU session ended without a final manifest")
             if self._session_encoding == "dense":
-                from vllm.model_executor.model_loader.reload import (
-                    finalize_layerwise_reload,
-                )
+                from vllm.model_executor.model_loader.reload import finalize_layerwise_reload
 
                 finalize_layerwise_reload(self.model, self.model_config)
             assert self._session_target_version is not None
@@ -259,8 +298,6 @@ def register_vime_delta_weight_transfer_engine() -> None:
 
 class VimeDeltaWorkerExtension:
     """Register the VIME WTE before the vLLM worker loads its model."""
-
-    pass
 
 
 # Resolving ``worker_extension_cls`` imports this module before GPUWorker loads

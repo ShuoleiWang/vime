@@ -24,6 +24,7 @@ def receiver_module():
         "vllm.distributed.weight_transfer.nccl_engine",
         "vllm.model_executor",
         "vllm.model_executor.model_loader",
+        "vllm.model_executor.model_loader.ep_weight_filter",
         "vllm.model_executor.model_loader.reload",
     ]
     saved = {name: sys.modules.get(name) for name in module_names}
@@ -72,10 +73,28 @@ def receiver_module():
     model_executor.__path__ = []
     model_loader = types.ModuleType("vllm.model_executor.model_loader")
     model_loader.__path__ = []
+    ep_filter_name = "vllm.model_executor.model_loader.ep_weight_filter"
+    ep_weight_filter = types.ModuleType(ep_filter_name)
+    ep_weight_filter.compute_local_expert_ids = lambda *args, **kwargs: None
+
+    def should_skip_weight(name, local_ids):
+        if ".experts." not in name:
+            return False
+        expert_id = name.split(".experts.", 1)[1].split(".", 1)[0]
+        return (
+            local_ids is not None
+            and expert_id.isdigit()
+            and int(expert_id) not in local_ids
+            and name.endswith(".weight")
+        )
+
+    ep_weight_filter.should_skip_weight = should_skip_weight
     reload_module = types.ModuleType("vllm.model_executor.model_loader.reload")
     reload_module.events = []
     reload_module.initialize_layerwise_reload = lambda model: reload_module.events.append(("initialize", model))
-    reload_module.finalize_layerwise_reload = lambda model, config: reload_module.events.append(("finalize", model, config))
+    reload_module.finalize_layerwise_reload = lambda model, config: reload_module.events.append(
+        ("finalize", model, config)
+    )
 
     sys.modules.update(
         {
@@ -86,6 +105,7 @@ def receiver_module():
             "vllm.distributed.weight_transfer.nccl_engine": nccl,
             "vllm.model_executor": model_executor,
             "vllm.model_executor.model_loader": model_loader,
+            "vllm.model_executor.model_loader.ep_weight_filter": ep_weight_filter,
             "vllm.model_executor.model_loader.reload": reload_module,
         }
     )
@@ -164,6 +184,7 @@ def _make_engine(module, monkeypatch):
     engine._reload_initialized = False
     engine._final_received = False
     engine._update_failed = False
+    engine._local_expert_ids = None
     return engine, loaded
 
 
@@ -196,7 +217,9 @@ def _info(module, **overrides):
 
 @pytest.mark.unit
 def test_worker_extension_import_registers_direct_backend(receiver_module):
-    assert receiver_module._test_factory.registry["vime_delta_nccl"] is (receiver_module.VimeDeltaNCCLWeightTransferEngine)
+    assert receiver_module._test_factory.registry["vime_delta_nccl"] is (
+        receiver_module.VimeDeltaNCCLWeightTransferEngine
+    )
 
 
 @pytest.mark.unit
@@ -325,6 +348,55 @@ def test_sparse_patch_and_noop_both_advance_transaction_version(
     engine.finish_weight_update()
     assert engine._committed_version == 3
     assert len(loaded) == 1
+
+
+@pytest.mark.unit
+def test_ep_filter_skips_nonlocal_expert_weights(
+    receiver_module,
+    monkeypatch,
+):
+    engine, loaded = _make_engine(receiver_module, monkeypatch)
+    engine._local_expert_ids = {0}
+    engine.model_update_group = _ReceiveGroup(
+        [
+            torch.tensor([0, 0, 0], dtype=torch.int32),
+            torch.tensor([1, 2, 3], dtype=torch.bfloat16),
+        ]
+    )
+
+    names = [
+        "model.dense.weight",
+        "model.experts.0.up_proj.weight",
+        "model.experts.1.up_proj.weight",
+    ]
+    patches = [
+        {
+            "name": name,
+            "shape": [1],
+            "dtype_name": "bfloat16",
+            "value_start": i,
+            "value_end": i + 1,
+            "position_start": i,
+            "position_end": i + 1,
+        }
+        for i, name in enumerate(names)
+    ]
+    engine.start_weight_update()
+    engine.receive_weights(
+        _info(
+            receiver_module,
+            encoding="indices",
+            patches=patches,
+            position_count=3,
+            value_count=3,
+        )
+    )
+
+    assert [patch.name for patch in loaded] == [
+        "model.dense.weight",
+        "model.experts.0.up_proj.weight",
+    ]
+    assert engine.model_update_group.payloads == []
 
 
 @pytest.mark.unit

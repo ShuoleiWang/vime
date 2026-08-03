@@ -5,11 +5,7 @@ import time
 
 import ray
 import torch
-
-from vllm.distributed.weight_transfer.nccl_engine import (
-    NCCLTrainerSendWeightsArgs,
-    NCCLWeightTransferEngine,
-)
+from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerSendWeightsArgs, NCCLWeightTransferEngine
 
 from .checkpoint_delta import CheckpointDeltaChunk, CheckpointDeltaSource
 from .update_weight_from_distributed import UpdateWeightFromDistributed
@@ -18,13 +14,16 @@ logger = logging.getLogger(__name__)
 
 
 class UpdateWeightFromCheckpointDelta(UpdateWeightFromDistributed):
-    """VIME direct DWU: full HF export, CPU diff, NCCL checkpoint patches."""
+    """VIME direct DWU: full HF export, GPU diff, NCCL checkpoint patches."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         if self.quantization_config is not None:
             raise NotImplementedError("VIME direct DWU does not support quantized models")
         self._delta_source = CheckpointDeltaSource()
+
+    def _get_weight_update_commit(self):
+        return self._delta_source.commit
 
     @torch.no_grad()
     def update_weights(self) -> None:
@@ -38,15 +37,17 @@ class UpdateWeightFromCheckpointDelta(UpdateWeightFromDistributed):
         started_at = time.perf_counter()
         try:
             super().update_weights()
-            if is_source:
-                self._delta_source.commit()
         except BaseException:
             if is_source:
                 self._delta_source.abort()
             raise
         if not is_source:
             return
-        density = self._delta_source.changed_elements / self._delta_source.total_elements if self._delta_source.total_elements else 0.0
+        density = (
+            self._delta_source.changed_elements / self._delta_source.total_elements
+            if self._delta_source.total_elements
+            else 0.0
+        )
         elapsed = time.perf_counter() - started_at
         self.update_weight_metrics.update(
             {

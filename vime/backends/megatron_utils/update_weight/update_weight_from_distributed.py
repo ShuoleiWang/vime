@@ -152,9 +152,13 @@ class UpdateWeightFromDistributed:
         out, self.update_weight_metrics = self.update_weight_metrics, {}
         return out
 
+    def _get_weight_update_commit(self) -> Callable[[], None] | None:
+        """Return an optional source commit run before publish and resume."""
+        return None
+
     @torch.no_grad()
     def update_weights(self) -> None:
-        """Run one coordinated full-weight update and commit on success."""
+        """Run one coordinated weight update and commit on success."""
         committed_version = self.weight_version
         coordinator = WeightUpdateCoordinator(self.rollout_engines, self.quantization_config)
 
@@ -179,6 +183,7 @@ class UpdateWeightFromDistributed:
                 current_version=committed_version,
                 transfer_target=transfer_target,
                 transfer_draft=draft_transfer,
+                commit=self._get_weight_update_commit(),
             )
         except BaseException:
             self.weight_version = committed_version

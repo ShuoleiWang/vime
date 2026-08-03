@@ -355,12 +355,14 @@ def test_update_weight_delta_disk_is_reserved(monkeypatch):
         ({"pipeline_model_parallel_size": 2}, "Megatron PP=1"),
         ({"vllm_pipeline_parallel_size": 2}, "vLLM PP=1"),
         ({"vllm_data_parallel_size": 2}, "vLLM DP=1"),
+        (
+            {"vllm_enable_deterministic_inference": True},
+            "batch-invariant deterministic inference",
+        ),
         ({"update_weight_start_version": 4}, "version 0"),
         ({"vllm_speculative_config": {"method": "mtp"}}, "speculative"),
         (
-            {
-                "rollout_function_path": "vime.rollout.fully_async_rollout.generate_rollout_fully_async"
-            },
+            {"rollout_function_path": "vime.rollout.fully_async_rollout.generate_rollout_fully_async"},
             "fully-async",
         ),
     ],

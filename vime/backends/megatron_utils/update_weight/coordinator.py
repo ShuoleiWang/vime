@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 WeightTransfer = Callable[[int], None]
+WeightCommit = Callable[[], None]
 
 
 def post_process_weights(
@@ -35,19 +36,19 @@ def post_process_weights(
 
 
 class WeightUpdateCoordinator:
-    """Coordinate one committed full-weight update across rollout engines.
+    """Coordinate one committed weight update across rollout engines.
 
     Transport-specific work stays in ``transfer_target``/``transfer_draft``.
     This class owns only the shared control plane:
 
     pause -> flush -> quant pre-process -> transfer -> quant post-process
-    -> publish committed version -> resume.
+    -> source commit -> publish committed version -> resume.
 
     The candidate version is returned only after every phase succeeds. Before
     resume, failures leave generation paused. If a batched resume partially
     succeeds, the coordinator best-effort pauses every engine again and restores
-    its version marker; external recovery is still required because vLLM applies
-    full weight chunks in place and cannot roll them back atomically. Transfer
+    its version metadata; external recovery is still required because vLLM applies
+    weight chunks in place and cannot roll them back atomically. Transfer
     callbacks are distributed operations and must surface failures collectively;
     this coordinator does not turn a rank-local exception into a collective one.
     """
@@ -66,6 +67,7 @@ class WeightUpdateCoordinator:
         current_version: int,
         transfer_target: WeightTransfer,
         transfer_draft: WeightTransfer | None = None,
+        commit: WeightCommit | None = None,
     ) -> int:
         candidate_version = current_version + 1
         try:
@@ -75,11 +77,12 @@ class WeightUpdateCoordinator:
                 transfer_draft(candidate_version)
 
             # Keep all trainer ranks aligned before rank 0 publishes the new
-            # committed version to rollout-engine wrappers.
+            # committed version to the rollout engines.
             self._barrier()
             self._publish_and_resume(
                 candidate_version=candidate_version,
                 current_version=current_version,
+                commit=commit,
             )
         except BaseException:
             logger.exception(
@@ -109,6 +112,7 @@ class WeightUpdateCoordinator:
         *,
         candidate_version: int,
         current_version: int,
+        commit: WeightCommit | None,
     ) -> None:
         def publish_and_resume_rank_zero() -> None:
             if self._uses_compressed_tensors():
@@ -118,9 +122,15 @@ class WeightUpdateCoordinator:
                     rollout_engines=self.rollout_engines,
                 )
 
+            # Commit transport-side source state while generation is still
+            # paused. A commit failure is broadcast to every trainer rank before
+            # the candidate version is published or any engine resumes.
+            if commit is not None:
+                commit()
+
             # Chunk RPCs carry a candidate version for compatibility, but do not
-            # publish it. Commit once, after every target/draft session and
-            # quantization hook has completed successfully.
+            # publish it. Publish once after the source and every rollout worker
+            # have completed the candidate successfully.
             try:
                 self._set_engine_version(candidate_version)
                 ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
@@ -139,8 +149,9 @@ class WeightUpdateCoordinator:
         except BaseException:
             logger.exception("Failed to re-pause every rollout engine after publish/resume error")
 
-        # GPU weights cannot be rolled back. Restore only the wrapper marker so
-        # recovery reuses this candidate instead of skipping a version.
+        # GPU weights and transport-side source state cannot be rolled back here.
+        # Restore only the version metadata so no engine advertises a partially
+        # resumed candidate. Backend-specific fail-stop recovery is still needed.
         try:
             self._set_engine_version(current_version)
         except BaseException:
