@@ -36,21 +36,29 @@ def all_gather_param(name: str, param: torch.nn.Parameter) -> torch.Tensor:
 
     param_partitions = [torch.empty_like(param.data) for _ in range(tp_size)]
     dist.all_gather(param_partitions, param.data, group=tp_group)
+    return merge_tensor_parallel_partitions(name, param, param_partitions)
+
+
+def merge_tensor_parallel_partitions(
+    name: str,
+    param: torch.Tensor,
+    partitions: Sequence[torch.Tensor],
+) -> torch.Tensor:
+    """Reconstruct the tensor layout expected by the raw HF converters."""
     partition_dim = param.partition_dim
     assert param.partition_stride == 1 or (
         param.partition_stride == 2 and "linear_fc1" in name
     ), "partition_stride != 1 is not supported"
-    # TODO: here we did an extra copy during concat, maybe merge this with convert_to_hf is better?
-    # TODO: check only GLU is used.
+    # Megatron stores GLU halves interleaved by TP rank.  Group each half
+    # before concatenation so the raw converter can split gate and up weights.
     if "linear_fc1.weight" in name or "linear_fc1.bias" in name:
-        param_partitions = [p.chunk(2, dim=0) for p in param_partitions]
-        param_partitions = [p[0] for p in param_partitions] + [p[1] for p in param_partitions]
-    # this is bug in megatron's grouped moe.
-    if "linear_fc2.weight" in name:
-        if partition_dim == 0:
-            partition_dim = 1
-    param = torch.cat(param_partitions, dim=partition_dim)
-    return param
+        split_partitions = [partition.chunk(2, dim=0) for partition in partitions]
+        partitions = [part[0] for part in split_partitions] + [part[1] for part in split_partitions]
+    # Grouped MoE FC2 weights report partition_dim=0 even though TP shards
+    # their input dimension.
+    if "linear_fc2.weight" in name and partition_dim == 0:
+        partition_dim = 1
+    return torch.cat(tuple(partitions), dim=partition_dim)
 
 
 def all_gather_params_async(
@@ -99,16 +107,7 @@ def all_gather_params_async(
             param_partitions = [
                 gathered_flat.narrow(0, rank * rank_stride + offset, numel).view_as(param) for rank in range(tp_size)
             ]
-            partition_dim = param.partition_dim
-            assert param.partition_stride == 1 or (
-                param.partition_stride == 2 and "linear_fc1" in info.name
-            ), "partition_stride != 1 is not supported"
-            if "linear_fc1.weight" in info.name or "linear_fc1.bias" in info.name:
-                param_partitions = [p.chunk(2, dim=0) for p in param_partitions]
-                param_partitions = [p[0] for p in param_partitions] + [p[1] for p in param_partitions]
-            if "linear_fc2.weight" in info.name and partition_dim == 0:
-                partition_dim = 1
-            gathered_params[index] = torch.cat(param_partitions, dim=partition_dim)
+            gathered_params[index] = merge_tensor_parallel_partitions(info.name, param, param_partitions)
             offset += numel
 
     assert all(param is not None for param in gathered_params)

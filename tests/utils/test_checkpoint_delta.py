@@ -5,7 +5,11 @@ from __future__ import annotations
 import pytest
 import torch
 
-from vime.backends.megatron_utils.update_weight.checkpoint_delta import CheckpointDeltaSource
+from vime.backends.megatron_utils.update_weight.checkpoint_delta import (
+    CheckpointDeltaBuilder,
+    CheckpointDeltaSource,
+    SparseCheckpointPatch,
+)
 
 NUM_GPUS = 0
 
@@ -248,3 +252,42 @@ def test_inventory_drift_and_version_mismatch_are_rejected():
     fresh = CheckpointDeltaSource()
     with pytest.raises(ValueError, match="must start at version 0"):
         fresh.begin_update(base_version=1, target_version=2)
+
+
+@pytest.mark.unit
+def test_checkpoint_builder_accepts_dense_seed_then_external_sparse_patches():
+    builder = CheckpointDeltaBuilder()
+    builder.begin_update(base_version=0, target_version=1, encoding="dense")
+    dense = builder.encode_dense([("model.a", _bf16([1, 2, 3]))])
+    assert dense is not None
+    assert builder.checkpoint_inventory == (("model.a", (3,)),)
+    builder.finish_update()
+    # The shard-local source validates its registry against the committed seed
+    # after transfer finishes but before this source transaction commits.
+    assert builder.checkpoint_inventory == (("model.a", (3,)),)
+    builder.commit()
+    assert builder.checkpoint_inventory == ()
+
+    builder.begin_update(base_version=1, target_version=2, encoding="indices")
+    assert builder.checkpoint_inventory == ()
+    sparse = builder.encode_sparse(
+        [
+            SparseCheckpointPatch(
+                name="model.a",
+                shape=(3,),
+                positions=torch.tensor([0, 2], dtype=torch.int32),
+                values=_bf16([-0.0, 9]),
+            )
+        ]
+    )
+    final = builder.finish_update()
+
+    assert sparse is not None
+    assert sparse.encoding == "indices"
+    assert torch.equal(sparse.positions, torch.tensor([0, 2], dtype=torch.int32))
+    assert torch.equal(sparse.values, _bf16([-0.0, 9]))
+    assert torch.signbit(sparse.values[0])
+    assert sparse.patches[0].name == "model.a"
+    assert final.is_final
+    assert final.sequence_no == 1
+    builder.abort()

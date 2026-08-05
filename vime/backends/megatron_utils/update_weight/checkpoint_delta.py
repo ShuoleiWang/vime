@@ -75,6 +75,256 @@ class CheckpointDeltaChunk:
             yield "__values__", self.values
 
 
+@dataclass(frozen=True)
+class SparseCheckpointPatch:
+    """Changed values for one tensor in final checkpoint coordinates."""
+
+    name: str
+    shape: tuple[int, ...]
+    positions: torch.Tensor
+    values: torch.Tensor
+
+
+class CheckpointDeltaBuilder:
+    """Build wire chunks without owning the source-side diff baseline.
+
+    A full-export source can add dense checkpoint tensors. A shard-local source
+    can add sparse patches after it has mapped local changes to checkpoint
+    coordinates. Versioning and wire metadata are shared by both paths.
+    """
+
+    def __init__(self, wire_dtype: torch.dtype = torch.bfloat16) -> None:
+        if wire_dtype != torch.bfloat16:
+            raise NotImplementedError("Direct DWU currently supports BF16 only")
+        self.wire_dtype = wire_dtype
+        self._committed_version = 0
+        self._active = False
+        self._finished = False
+        self._encoding: DeltaEncoding = "dense"
+        self._base_version = 0
+        self._target_version = 0
+        self._next_sequence_no = 0
+        self._dense_inventory: dict[str, tuple[int, ...]] = {}
+        self.total_elements = 0
+        self.changed_elements = 0
+        self.wire_bytes = 0
+
+    @property
+    def is_seed_update(self) -> bool:
+        return self._encoding == "dense"
+
+    @property
+    def checkpoint_inventory(self) -> tuple[tuple[str, tuple[int, ...]], ...]:
+        """Return the checkpoint tensors encoded by the active dense seed."""
+        return tuple(sorted(self._dense_inventory.items()))
+
+    def begin_update(
+        self,
+        *,
+        base_version: int,
+        target_version: int,
+        encoding: DeltaEncoding,
+    ) -> None:
+        if self._active:
+            raise RuntimeError("A checkpoint delta update is already active")
+        if target_version != base_version + 1:
+            raise ValueError("Checkpoint delta target_version must be base_version + 1")
+        if base_version != self._committed_version:
+            raise RuntimeError(
+                f"Checkpoint delta builder version mismatch: committed={self._committed_version}, update={base_version}"
+            )
+        if encoding == "dense" and base_version != 0:
+            raise ValueError("Dense checkpoint transfer is only valid for the initial seed")
+        if encoding == "indices" and base_version == 0:
+            raise ValueError("Sparse checkpoint transfer requires a committed dense seed")
+
+        self._active = True
+        self._finished = False
+        self._encoding = encoding
+        self._base_version = base_version
+        self._target_version = target_version
+        self._next_sequence_no = 0
+        self._dense_inventory = {}
+        self.total_elements = 0
+        self.changed_elements = 0
+        self.wire_bytes = 0
+
+    @torch.no_grad()
+    def encode_dense(
+        self,
+        named_tensors: Iterable[tuple[str, torch.Tensor]],
+    ) -> CheckpointDeltaChunk | None:
+        self._require_encoding("dense")
+        layout: list[CheckpointPatchSpec] = []
+        values: list[torch.Tensor] = []
+        offset = 0
+        device: torch.device | None = None
+        for name, tensor in named_tensors:
+            if name in self._dense_inventory:
+                raise ValueError(f"Duplicate checkpoint tensor in one seed: {name!r}")
+            current = self._as_wire_values(name, tensor)
+            self._dense_inventory[name] = tuple(int(size) for size in current.shape)
+            if device is None:
+                device = current.device
+            elif current.device != device:
+                raise ValueError("All tensors in one checkpoint chunk must use the same device")
+            end = offset + current.numel()
+            layout.append(
+                CheckpointPatchSpec(
+                    name=name,
+                    shape=tuple(current.shape),
+                    dtype_name="bfloat16",
+                    value_start=offset,
+                    value_end=end,
+                    position_start=0,
+                    position_end=0,
+                )
+            )
+            values.append(current.reshape(-1))
+            offset = end
+
+        if not values:
+            return None
+        flat = torch.cat(values)
+        self.total_elements += flat.numel()
+        self.changed_elements += flat.numel()
+        chunk = self._new_chunk(
+            patches=layout,
+            positions=torch.empty(0, dtype=torch.int32, device=flat.device),
+            values=flat,
+        )
+        self.wire_bytes += chunk.wire_bytes
+        return chunk
+
+    @torch.no_grad()
+    def encode_sparse(
+        self,
+        patches: Iterable[SparseCheckpointPatch],
+    ) -> CheckpointDeltaChunk | None:
+        self._require_encoding("indices")
+        specs: list[CheckpointPatchSpec] = []
+        positions: list[torch.Tensor] = []
+        values: list[torch.Tensor] = []
+        offset = 0
+        device: torch.device | None = None
+        for patch in patches:
+            patch_positions = patch.positions.detach().contiguous()
+            patch_values = self._as_wire_values(patch.name, patch.values).reshape(-1)
+            if patch_positions.dtype != torch.int32:
+                raise TypeError(f"{patch.name}: sparse checkpoint positions must use int32")
+            if patch_positions.ndim != 1 or patch_positions.numel() != patch_values.numel():
+                raise ValueError(f"{patch.name}: sparse positions and values must be equal-length vectors")
+            if not patch_positions.numel():
+                continue
+            if patch_positions.device != patch_values.device:
+                raise ValueError(f"{patch.name}: sparse positions and values must use the same device")
+            if device is None:
+                device = patch_values.device
+            elif patch_values.device != device:
+                raise ValueError("All patches in one checkpoint chunk must use the same device")
+            numel = 1
+            for size in patch.shape:
+                numel *= int(size)
+            if numel >= 1 << 31:
+                raise NotImplementedError(f"{patch.name}: int32 positions require fewer than 2^31 elements")
+
+            end = offset + patch_values.numel()
+            specs.append(
+                CheckpointPatchSpec(
+                    name=patch.name,
+                    shape=tuple(int(size) for size in patch.shape),
+                    dtype_name="bfloat16",
+                    value_start=offset,
+                    value_end=end,
+                    position_start=offset,
+                    position_end=end,
+                )
+            )
+            positions.append(patch_positions)
+            values.append(patch_values)
+            offset = end
+
+        if not values:
+            return None
+        chunk = self._new_chunk(
+            patches=specs,
+            positions=torch.cat(positions),
+            values=torch.cat(values),
+        )
+        self.changed_elements += chunk.values.numel()
+        self.wire_bytes += chunk.wire_bytes
+        return chunk
+
+    def finish_update(self) -> CheckpointDeltaChunk:
+        self._require_active()
+        if self._finished:
+            raise RuntimeError("finish_update() was already called")
+        self._finished = True
+        return self._new_chunk(
+            patches=[],
+            positions=torch.empty(0, dtype=torch.int32),
+            values=torch.empty(0, dtype=self.wire_dtype),
+            is_final=True,
+        )
+
+    def commit(self) -> None:
+        self._require_active()
+        if not self._finished:
+            raise RuntimeError("finish_update() must be called before commit()")
+        self._committed_version = self._target_version
+        self._clear_transaction()
+
+    def abort(self) -> None:
+        if self._active:
+            self._clear_transaction()
+
+    def _new_chunk(
+        self,
+        *,
+        patches: list[CheckpointPatchSpec],
+        positions: torch.Tensor,
+        values: torch.Tensor,
+        is_final: bool = False,
+    ) -> CheckpointDeltaChunk:
+        chunk = CheckpointDeltaChunk(
+            schema_version=1,
+            base_version=self._base_version,
+            target_version=self._target_version,
+            sequence_no=self._next_sequence_no,
+            is_final=is_final,
+            encoding=self._encoding,
+            patches=patches,
+            positions=positions,
+            values=values,
+        )
+        self._next_sequence_no += 1
+        return chunk
+
+    def _as_wire_values(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        current = tensor.detach()
+        if not current.is_floating_point():
+            raise NotImplementedError(f"{name}: direct DWU supports floating-point weights only")
+        if current.dtype != self.wire_dtype:
+            current = current.to(self.wire_dtype)
+        return current.contiguous()
+
+    def _require_active(self) -> None:
+        if not self._active:
+            raise RuntimeError("begin_update() must be called first")
+
+    def _require_encoding(self, encoding: DeltaEncoding) -> None:
+        self._require_active()
+        if self._finished:
+            raise RuntimeError("Cannot add checkpoint data after finish_update()")
+        if self._encoding != encoding:
+            raise RuntimeError(f"The active checkpoint update uses {self._encoding!r}, not {encoding!r}")
+
+    def _clear_transaction(self) -> None:
+        self._dense_inventory = {}
+        self._active = False
+        self._finished = False
+
+
 class DeltaWeightSource(Protocol):
     """Source-side transaction boundary shared by future delta transports."""
 

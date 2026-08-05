@@ -14,6 +14,21 @@ from .qwen3_vl import convert_qwen3vl_to_hf
 from .qwen3moe import convert_qwen3moe_to_hf
 
 
+_SHARD_LOCAL_CONVERTER_NAMES = (
+    "minimaxm2",
+    "minimax_m2",
+    "glm4",
+    "deepseekv3",
+    "glmmoedsa",
+    "gpt_oss",
+    "gpt-oss",
+    "gptoss",
+    "qwen",
+    "llama",
+    "mimo",
+)
+
+
 # TODO unify w/ `convert_to_hf`
 def postprocess_hf_param(args, megatron_param_name, hf_param_name, param):
     param = remove_padding(megatron_param_name, param, args.vocab_size)
@@ -62,3 +77,10 @@ def _convert_to_hf_core(args, model_name, name, param):
         raise ValueError(f"Unsupported model: {model_name}")
 
     return converted_named_tensors
+
+
+def supports_shard_local_conversion(model_name: str) -> bool:
+    """Return whether one raw-converter input can be mapped independently."""
+    normalized_name = model_name.lower()
+    # Gemma4 combines several parameters in a converter-side cache.
+    return "gemma4" not in normalized_name and any(name in normalized_name for name in _SHARD_LOCAL_CONVERTER_NAMES)

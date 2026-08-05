@@ -847,6 +847,84 @@ def checkpoint_delta_updater(upw):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("model_name", "topology_supported", "expect_shard_source"),
+    (
+        ("LlamaForCausalLM", True, True),
+        ("Qwen3MoeForCausalLM", False, False),
+        ("Gemma4ForConditionalGeneration", True, False),
+    ),
+)
+def test_checkpoint_delta_selects_shard_source(
+    checkpoint_delta_updater,
+    monkeypatch,
+    model_name,
+    topology_supported,
+    expect_shard_source,
+):
+    args = types.SimpleNamespace(
+        megatron_to_hf_mode="raw",
+        update_weight_buffer_size=1234,
+    )
+    monkeypatch.setattr(
+        checkpoint_delta_updater.MegatronShardDeltaSource,
+        "supports",
+        lambda _args: topology_supported,
+    )
+
+    updater = checkpoint_delta_updater.UpdateWeightFromCheckpointDelta(
+        args,
+        [],
+        lambda: {},
+        model_name=model_name,
+        quantization_config=None,
+    )
+
+    assert (updater._shard_source is not None) is expect_shard_source
+    assert isinstance(
+        updater._wire_source,
+        (
+            checkpoint_delta_updater.CheckpointDeltaBuilder
+            if expect_shard_source
+            else checkpoint_delta_updater.CheckpointDeltaSource
+        ),
+    )
+
+
+@pytest.mark.unit
+def test_seed_inventory_accepts_an_exact_match_and_rejects_drift(
+    checkpoint_delta_updater,
+    monkeypatch,
+):
+    updater = object.__new__(checkpoint_delta_updater.UpdateWeightFromCheckpointDelta)
+    updater._is_pp_src_rank = True
+    updater._wire_source = checkpoint_delta_updater.CheckpointDeltaBuilder()
+    updater._wire_source.begin_update(base_version=0, target_version=1, encoding="dense")
+    updater._wire_source.encode_dense(
+        [
+            ("model.a", torch.zeros(2, dtype=torch.bfloat16)),
+            ("model.b", torch.zeros(1, dtype=torch.bfloat16)),
+        ]
+    )
+
+    monkeypatch.setattr(checkpoint_delta_updater.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(checkpoint_delta_updater, "get_gloo_group", lambda: "gloo")
+
+    def gather_status(statuses, local_status, *, group):
+        assert group == "gloo"
+        statuses[0] = local_status
+
+    monkeypatch.setattr(checkpoint_delta_updater.dist, "all_gather_object", gather_status)
+
+    updater._shard_source = types.SimpleNamespace(checkpoint_inventory=(("model.a", (2,)), ("model.b", (1,))))
+    updater._validate_seed_inventory()
+
+    updater._shard_source = types.SimpleNamespace(checkpoint_inventory=(("model.a", (3,)), ("model.c", (1,))))
+    with pytest.raises(RuntimeError, match="differs from the dense seed"):
+        updater._validate_seed_inventory()
+
+
+@pytest.mark.unit
 def test_checkpoint_delta_snapshot_commits_before_coordinator_returns(
     upw,
     checkpoint_delta_updater,
@@ -872,7 +950,9 @@ def test_checkpoint_delta_snapshot_commits_before_coordinator_returns(
     obj = object.__new__(checkpoint_delta_updater.UpdateWeightFromCheckpointDelta)
     obj.weight_version = 0
     obj._is_pp_src_rank = True
-    obj._delta_source = Source()
+    obj._wire_source = Source()
+    obj._shard_source = None
+    obj._shard_update_active = False
     obj.update_weight_metrics = {}
 
     def coordinator_success(_self):
@@ -887,6 +967,13 @@ def test_checkpoint_delta_snapshot_commits_before_coordinator_returns(
         upw.UpdateWeightFromDistributed,
         "update_weights",
         coordinator_success,
+    )
+    monkeypatch.setattr(checkpoint_delta_updater.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(checkpoint_delta_updater, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(
+        checkpoint_delta_updater.dist,
+        "all_gather_object",
+        lambda statuses, status, *, group: statuses.__setitem__(0, status),
     )
 
     obj.update_weights()
@@ -920,7 +1007,9 @@ def test_checkpoint_delta_snapshot_aborts_when_coordinator_fails(
     obj = object.__new__(checkpoint_delta_updater.UpdateWeightFromCheckpointDelta)
     obj.weight_version = 0
     obj._is_pp_src_rank = True
-    obj._delta_source = Source()
+    obj._wire_source = Source()
+    obj._shard_source = None
+    obj._shard_update_active = False
 
     def coordinator_failure(_self):
         events.append(("coordinator-failure",))
@@ -930,6 +1019,13 @@ def test_checkpoint_delta_snapshot_aborts_when_coordinator_fails(
         upw.UpdateWeightFromDistributed,
         "update_weights",
         coordinator_failure,
+    )
+    monkeypatch.setattr(checkpoint_delta_updater.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(checkpoint_delta_updater, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(
+        checkpoint_delta_updater.dist,
+        "all_gather_object",
+        lambda statuses, status, *, group: statuses.__setitem__(0, status),
     )
 
     with pytest.raises(RuntimeError, match="publish failed"):
